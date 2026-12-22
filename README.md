@@ -38,6 +38,8 @@ The page first tries a WebSocket, the fastest route. Some networks and proxies b
 
 The note under **Join** on the title screen says where things stand: connecting, waking the server, connected, connected on the backup route, or can't reach the server (with a short reason). The page keeps trying in the background and switches the online buttons on as soon as it connects, with no reload. A player whose line drops keeps their seat for about 15 seconds and comes back into the same match.
 
+In a match, the game menu (☰) shows the connection: fast or backup route, the ping to the server, how many times it reconnected and, for friends, how many updates a second arrive from the host. If the line drops, a note says it is reconnecting instead of the picture freezing.
+
 To see what the server is doing, open `https://<your-service-name>.onrender.com/health`. It shows the build version (so you can tell a new upload is live), how long it has been running, how many players are on each route, and how many rooms are open. It shows nothing about who the players are.
 
 ## Limits built into the server

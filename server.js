@@ -9,7 +9,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
-const BUILD = '2026-12-22.3';
+const BUILD = '2026-12-22.4';
 const PORT = +process.env.PORT || 10000;
 const PUBLIC = path.join(__dirname, 'public');
 const LIMITS = {
@@ -17,7 +17,7 @@ const LIMITS = {
   maxPerIp: +process.env.MAX_PER_IP || 40,              // players from one address (a shared phone network counts as one)
   maxGameRooms: +process.env.MAX_ROOMS || 120,
   maxPerRoom: 6,                                        // players in a game room
-  maxMessage: 6 * 1024,                                 // bytes per WebSocket message
+  maxMessage: 16 * 1024,                                // bytes per WebSocket message (a whole state is at most maxPresence)
   maxBatch: 16 * 1024, maxBatchMsgs: 40,                // bytes and messages per post on the backup route
   maxPresence: 4096,                                    // bytes of one player's state
   ratePerSec: 60, burst: 120,                           // messages per player
@@ -25,6 +25,8 @@ const LIMITS = {
   graceMs: 15000,                                       // a dropped player keeps their seat this long
   idleMs: 30000,                                        // a backup-route session with nothing attached closes after this
   pollHoldMs: 20000, maxQueue: 600,
+  wsBacklog: 24 * 1024,                                 // bytes waiting on a WebSocket before state starts merging
+  heartbeatMs: 2000,
 };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.woff2': 'font/woff2', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.txt': 'text/plain; charset=utf-8' };
 // For tests only, leave unset when hosting: TEST_DELAY_MS delays every message the server sends;
@@ -45,10 +47,10 @@ let nextId = 1;
 function admit(ip) { return players.size < LIMITS.maxConnections && (perIp.get(ip) || 0) < LIMITS.maxPerIp; }
 function newPlayer(ip) {
   const p = { id: 'p' + (nextId++).toString(36) + token(2), rt: token(16), ip, rooms: new Set(), tokens: LIMITS.burst, last: Date.now(), tr: null, timer: null, gone: false };
-  p.send = (s, key) => {
+  p.send = (s, key, obj) => {
     if (!p.tr) return;
-    if (!DELAY) return p.tr.send(s, key);
-    const tr = p.tr; setTimeout(() => { if (p.tr === tr) tr.send(s, key); }, DELAY);
+    if (!DELAY) return p.tr.send(s, key, obj);
+    const tr = p.tr; setTimeout(() => { if (p.tr === tr) tr.send(s, key, obj); }, DELAY);
   };
   players.set(p.id, p); byResume.set(p.rt, p); perIp.set(ip, (perIp.get(ip) || 0) + 1);
   return p;
@@ -94,8 +96,9 @@ function cleanPresence(o) {
 }
 const say = (p, obj) => p.send(JSON.stringify(obj));
 function roomPeers(name) { const r = rooms.get(name); return r ? [...r.values()].map(v => ({ peer: v.p.id, presence: v.presence })) : []; }
-// presence messages carry a key, so a slow connection only ever gets the newest state of each player
-function broadcast(name, obj, except, key) { const r = rooms.get(name); if (!r) return; const s = JSON.stringify(obj); for (const v of r.values()) if (v.p !== except) v.p.send(s, key); }
+// state changes go out as patches with a key, so a slow connection can merge them and only ever gets the newest state
+function broadcast(name, obj, except, key, only) { const r = rooms.get(name); if (!r) return; const s = JSON.stringify(obj); for (const v of r.values()) if (v.p !== except && (!only || only(v))) v.p.send(s, key, obj); }
+const isHost = v => v.presence && v.presence.host === 1;
 function leave(p, name) {
   const r = rooms.get(name); if (!r || !r.has(p.id)) return;
   r.delete(p.id); p.rooms.delete(name);
@@ -111,24 +114,30 @@ function join(p, name) {
   if (name !== 'lobby' && !r.has(p.id) && r.size >= LIMITS.maxPerRoom) return say(p, { t: 'err', room: name, why: 'room full' });
   if (!r.has(p.id)) { r.set(p.id, { p, presence: {} }); p.rooms.add(name); }
   say(p, { t: 'joined', room: name, peers: roomPeers(name).filter(x => x.peer !== p.id) });
-  broadcast(name, { t: 'pres', room: name, peer: p.id, presence: r.get(p.id).presence }, p, 'p|' + name + '|' + p.id);
+  broadcast(name, { t: 'pres', room: name, peer: p.id, presence: r.get(p.id).presence }, p);
 }
 function handle(p, m) {
   const now = Date.now(); p.tokens = Math.min(LIMITS.burst, p.tokens + (now - p.last) / 1000 * LIMITS.ratePerSec); p.last = now;
   if (p.tokens < 1) return; // too fast: drop quietly
   p.tokens -= 1;
-  if (!m || typeof m !== 'object' || typeof m.room !== 'string') return;
+  if (!m || typeof m !== 'object') return;
+  if (m.t === 'ping') return say(p, { t: 'pong', n: +m.n || 0 });
+  if (typeof m.room !== 'string') return;
   if (m.t === 'join') return join(p, m.room);
   if (m.t === 'leave') return leave(p, m.room);
   if (m.t === 'pres') {
     const r = rooms.get(m.room); const me = r && r.get(p.id); if (!me) return;
     const patch = m.patch; if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return;
-    const next = { ...me.presence };
-    for (const k of Object.keys(patch).slice(0, 12)) { if (patch[k] === null) delete next[k]; else next[k] = patch[k]; }
+    const next = { ...me.presence }, keys = Object.keys(patch).slice(0, 12);
+    for (const k of keys) { if (patch[k] === null) delete next[k]; else next[k] = patch[k]; }
     const cleaned = cleanPresence(next);
     if (Buffer.byteLength(JSON.stringify(cleaned)) > LIMITS.maxPresence) { if (process.env.TEST_LOG) console.error('too big', m.room, Buffer.byteLength(JSON.stringify(cleaned))); return say(p, { t: 'err', room: m.room, why: 'too big' }); }
     me.presence = cleaned;
-    broadcast(m.room, { t: 'pres', room: m.room, peer: p.id, presence: cleaned }, p, 'p|' + m.room + '|' + p.id);
+    const out = {}; for (const k of keys) out[k] = k in cleaned ? cleaned[k] : null;
+    // in a game room, a friend's inputs only matter to the host, who sends everyone the picture
+    let only = null;
+    if (m.room !== 'lobby' && !isHost(me)) { const r = rooms.get(m.room); for (const v of r.values()) if (isHost(v)) { only = isHost; break; } }
+    broadcast(m.room, { t: 'pres', room: m.room, peer: p.id, patch: out }, p, 'p|' + m.room + '|' + p.id, only);
   }
 }
 
@@ -136,11 +145,11 @@ function handle(p, m) {
 const sessions = new Map(); // secret session id -> transport
 function httpTransport(p) {
   const tr = { kind: 'poll', sid: token(18), p, q: [], keyed: new Map(), seq: 0, sse: null, blocked: false, poll: null, seen: Date.now(), dead: false };
-  tr.send = (s, key) => {
+  tr.send = (s, key, obj) => {
     if (tr.dead) return;
     if (!key) tr.keyed.clear(); // keep order: a newer state never jumps ahead of a join or leave
-    else { const it = tr.keyed.get(key); if (it) { it.s = s; return; } }
-    const it = { seq: ++tr.seq, s, key }; tr.q.push(it); if (key) tr.keyed.set(key, it);
+    else { const it = tr.keyed.get(key); if (it) { mergeInto(it, s, obj); return; } }
+    const it = { seq: ++tr.seq, s, key, obj }; tr.q.push(it); if (key) tr.keyed.set(key, it);
     if (tr.q.length > LIMITS.maxQueue) { tr.kick(); detach(p, tr); return; }
     if (tr.sse) flushSse(tr); else if (tr.poll) answerPoll(tr);
   };
@@ -152,6 +161,11 @@ function httpTransport(p) {
   };
   sessions.set(tr.sid, tr);
   return tr;
+}
+// a waiting patch takes in the newer one, so nothing is lost and only one message goes
+function mergeInto(it, s, obj) {
+  if (it.obj && obj && it.obj.patch && obj.patch) { it.obj = { ...obj, patch: { ...it.obj.patch, ...obj.patch } }; it.s = JSON.stringify(it.obj); }
+  else { it.s = s; it.obj = obj; }
 }
 function flushSse(tr) {
   while (tr.sse && !tr.blocked && tr.q.length) {
@@ -235,7 +249,8 @@ setInterval(() => {
   for (const [ip, o] of opens) if (now - o.t > 60000) opens.delete(ip);
 }, 5000).unref();
 // a heartbeat on every route, so a client can tell a quiet line from a dead one
-setInterval(() => { const s = JSON.stringify({ t: 'hb' }); for (const p of players.values()) p.send(s, 'hb'); }, 10000).unref();
+setInterval(() => { const s = JSON.stringify({ t: 'hb' }); for (const p of players.values()) p.send(s, 'hb'); }, LIMITS.heartbeatMs).unref();
+setInterval(() => { for (const p of players.values()) if (p.tr && p.tr.tick) p.tr.tick(); }, 25).unref();
 
 // ---------- static files and health ----------
 function health(res) {
@@ -277,7 +292,18 @@ server.on('upgrade', held((req, socket, head) => {
   wss.handleUpgrade(req, socket, head, ws => {
     const p = claim(req, url);
     if (!p) { ws.close(1013, 'busy'); return; }
-    const tr = { kind: 'ws', send: s => { if (ws.readyState === 1) ws.send(s); }, kick: () => { try { ws.close(4000, 'replaced'); } catch {} } };
+    // while this player's line is backed up, state patches wait and merge instead of piling up
+    const held = new Map();
+    const flush = () => { if (ws.readyState !== 1) return; for (const it of held.values()) ws.send(it.s); held.clear(); };
+    const tr = { kind: 'ws', held,
+      send: (s, key, obj) => {
+        if (ws.readyState !== 1) return;
+        if (key && (held.size || ws.bufferedAmount > LIMITS.wsBacklog)) { const it = held.get(key); if (it) mergeInto(it, s, obj); else held.set(key, { s, obj }); return; }
+        if (held.size) flush();
+        ws.send(s);
+      },
+      tick: () => { if (held.size && ws.bufferedAmount <= LIMITS.wsBacklog) flush(); },
+      kick: () => { try { ws.close(4000, 'replaced'); } catch {} } };
     ws.isAlive = true;
     ws.on('pong', () => { ws.isAlive = true; });
     ws.on('message', (data, isBinary) => { if (isBinary || p.tr !== tr) return; let m; try { m = JSON.parse(data); } catch { return; } handle(p, m); });
