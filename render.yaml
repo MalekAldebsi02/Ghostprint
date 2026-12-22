@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: ghostprint
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /health
